@@ -85,6 +85,25 @@ window.__ModuleLoader__.load({
       return a.priority - b.priority || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id);
     }
 
+    function distinguishChildren(group) {
+      const byTitle = new Map();
+      for (const row of group.rows) {
+        if (row.id === group.id) continue;
+        if (!byTitle.has(row.title)) byTitle.set(row.title, []);
+        byTitle.get(row.title).push(row);
+      }
+      for (const rows of byTitle.values()) {
+        if (rows.length < 2) continue;
+        const names = new Map();
+        for (const { name } of rows) names.set(name, (names.get(name) ?? 0) + 1);
+        for (const row of rows) {
+          const label = row.name && names.get(row.name) === 1 ? row.name : row.id;
+          // Put the distinguishing name first so it survives title clipping.
+          row.title = `${label} · ${row.title}`;
+        }
+      }
+    }
+
     // Iterate byId, not just ids: the former also contains catalog-only helpers.
     function inbox(list, statuses, names, archived) {
       const groups = new Map();
@@ -109,10 +128,13 @@ window.__ModuleLoader__.load({
           : undefined;
         if (child?.mode === 'external') continue;
         const title = child?.label || child?.name || session.title?.trim() || session.displayTitle;
-        groups.get(root.id).rows.push({ id, title, updatedAt, running, ...reason });
+        groups.get(root.id).rows.push({ id, title, name: child?.name, updatedAt, running, ...reason });
       }
       const result = [...groups.values()].filter(group => group.rows.length);
-      for (const group of result) group.rows.sort(compare);
+      for (const group of result) {
+        distinguishChildren(group);
+        group.rows.sort(compare);
+      }
       return result.sort((a, b) => compare(a.rows[0], b.rows[0]));
     }
 
@@ -153,6 +175,12 @@ window.__ModuleLoader__.load({
       return [...byKind].map(([kind, families]) => ({
         kind, families, count: kind === 'running' ? undefined : families.length,
       }));
+    }
+
+    function recoveryIndex(keys, previous) {
+      if (!previous) return keys.findIndex(key => key?.startsWith('session:'));
+      const same = keys.indexOf(previous.key);
+      return same >= 0 ? same : Math.min(previous.index, keys.length - 1);
     }
 
     function position(rect, width, height) {
@@ -212,7 +240,9 @@ window.__ModuleLoader__.load({
       return () => { live = false; };
     }
 
-    return { inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, position, createPopup, afterExit };
+    return {
+      inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, recoveryIndex, position, createPopup, afterExit,
+    };
   },
 });
 
@@ -223,7 +253,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } = React;
     const {
-      inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, position, createPopup, afterExit,
+      inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, recoveryIndex, position, createPopup, afterExit,
     } = require('./client.inbox.js');
     const slot = 'conversation.session.header.utilities';
     const ns = 'dsh-knock';
@@ -235,7 +265,7 @@ window.__ModuleLoader__.load({
         approval: 'Approval', question: 'Question', 'plan-review': 'Plan review',
         input: 'Needs input', failed: 'Failed', unread: 'Unread result', running: 'Running',
         ungrouped: 'Ungrouped', main: 'Main session',
-        loading: 'Loading sessions…', offline: 'Unread results may be out of date.',
+        loading: 'Loading sessions…', offline: 'Some session statuses may be out of date.',
         workspaceError: 'Workspace information may be out of date.',
         error: 'Could not open this conversation. Try again.',
       },
@@ -246,7 +276,7 @@ window.__ModuleLoader__.load({
         approval: '待审批', question: '待回答', 'plan-review': '待审核计划',
         input: '待处理', failed: '执行失败', unread: '未读结果', running: '正在运行',
         ungrouped: '未分组', main: '主会话',
-        loading: '正在加载会话…', offline: '未读结果可能不是最新状态。',
+        loading: '正在加载会话…', offline: '部分会话状态可能不是最新状态。',
         workspaceError: '工作区信息可能不是最新状态。',
         error: '无法打开此会话，请重试。',
       },
@@ -313,6 +343,7 @@ window.__ModuleLoader__.load({
           const details = { title, context, reason, kind: row.kind };
           return h('button', {
             type: 'button', key: row.id, className: 'knock-row',
+            'data-knock-focus': `session:${row.id}`,
             'aria-current': current === row.id ? 'page' : undefined,
             'aria-label': label, title: preview ? undefined : label,
             onPointerEnter: event => {
@@ -337,6 +368,7 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'knock-section', 'aria-label': label },
         h('button', {
           type: 'button', className: 'knock-head', 'aria-expanded': expanded,
+          'data-knock-focus': `section:${kind}`,
           onClick: () => {
             props.preview?.dismiss();
             setExpanded(value => !value);
@@ -427,24 +459,23 @@ window.__ModuleLoader__.load({
         };
       }, [anchor, close, open]);
 
-      // Only recover lost focus. A user may have scrolled past a still-focused
-      // row with the wheel; unrelated live updates must not scroll them back.
-      const focusIndex = useRef(null);
+      // Keep the focused session when it moves between sections. A user may
+      // have scrolled past a surviving button; don't scroll them back.
+      const focus = useRef(null);
       useLayoutEffect(() => {
         const element = panel.current;
         if (!open || style.visibility) return;
         const active = element.ownerDocument.activeElement;
         if (element.contains(active) && active !== element) return;
-        const rows = element.querySelectorAll('button');
-        const target = focusIndex.current === null ? element.querySelector('.knock-row')
-          : rows[Math.min(focusIndex.current, rows.length - 1)];
-        (target ?? element).focus();
+        const buttons = Array.from(element.querySelectorAll('[data-knock-focus]'));
+        const index = recoveryIndex(buttons.map(button => button.dataset.knockFocus), focus.current);
+        (buttons[index] ?? element).focus();
       }, [style, groups, open]);
 
       function rememberFocus(event) {
-        const rows = Array.from(panel.current.querySelectorAll('button'));
-        const index = rows.indexOf(event.target);
-        if (index >= 0) focusIndex.current = index;
+        const buttons = Array.from(panel.current.querySelectorAll('[data-knock-focus]'));
+        const index = buttons.indexOf(event.target);
+        if (index >= 0) focus.current = { index, key: event.target.dataset.knockFocus };
       }
 
       function onKeyDown(event) {
@@ -595,7 +626,7 @@ window.__ModuleLoader__.load({
           }),
         }, Knock));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay', id: ns, registrant: 'dsh-knock/activity-popup', locale: ns,
+          name: 'shell.overlay', id: ns, registrant: 'dsh-knock/live-activity-popup', locale: ns,
           inject: () => ({ hooks: { knockPopup: popup }, popup, jump: row => openConversation(ctx, row) }),
         }, PopupLayer));
       },

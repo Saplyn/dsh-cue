@@ -16,7 +16,7 @@ try {
   delete globalThis.window;
 }
 const {
-  inbox, workspaceIndex, openConversation, position, sameInbox, attentionCount, sections, createPopup, afterExit,
+  inbox, workspaceIndex, openConversation, position, sameInbox, attentionCount, sections, recoveryIndex, createPopup, afterExit,
 } = modules.get('client.inbox.js').factory();
 const row = (id, extra = {}) => ({ id, displayTitle: id, updatedAt: 0, blank: false, ...extra });
 const child = (id, parentId) => row(id, { parentId, origin: 'subagent' });
@@ -175,6 +175,39 @@ test('running does not hide attention, double-count a family, or leave a stale r
   assert.equal(attentionCount(seen), 0);
   assert.deepEqual(sections(seen).map(s => s.kind), ['running']);
   assert.deepEqual(select(rows, {}), []);
+});
+
+test('running siblings with the same label remain distinguishable without changing their targets', () => {
+  const rows = [row('one'), child('left', 'one'), child('right', 'one'), child('older', 'one'), child('other', 'one')];
+  const entries = [
+    { id: 'left', name: 'first', label: 'Check logs' },
+    { id: 'right', name: 'second', label: 'Check logs' },
+    { id: 'older', label: 'Check logs' },
+    { id: 'other', name: 'third', label: 'Check config' },
+  ];
+  const statuses = Object.fromEntries(entries.map(({ id }) => [id, { running: true }]));
+  const [group] = select(rows, statuses, { one: { subagentCatalog: entries } });
+  assert.deepEqual(group.rows.map(r => [r.id, r.title]), [
+    ['left', 'first · Check logs'], ['older', 'older · Check logs'],
+    ['other', 'Check config'], ['right', 'second · Check logs'],
+  ]);
+});
+
+test('focus returns to the same agent when it moves from running to unread', () => {
+  const buttons = groups => sections(groups).flatMap(({ kind, families }) => [
+    `section:${kind}`, ...families.flatMap(group => group.rows.map(({ id }) => `session:${id}`)),
+  ]);
+  const rows = [row('a'), row('b'), row('c')];
+  const running = { running: true };
+  const before = buttons(select(rows, { a: running, b: running, c: running }));
+  const previous = { index: before.indexOf('session:c'), key: 'session:c' };
+  const after = buttons(select(rows, { a: running, b: running, c: unread }));
+  assert.equal(after[previous.index], 'session:a');
+  assert.equal(after[recoveryIndex(after, previous)], 'session:c');
+  const removed = buttons(select(rows, { a: running, b: running }));
+  assert.equal(removed[recoveryIndex(removed, previous)], 'session:b');
+  assert.equal(recoveryIndex(before, null), 1);
+  assert.equal(recoveryIndex([], previous), -1);
 });
 
 test('localizes the default workspace and disambiguates only duplicate names', () => {
