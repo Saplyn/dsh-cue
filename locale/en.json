@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-knock",
+    "description": "In a started conversation, open the upper-right bell to see questions, approvals, plan reviews, failures, and unread results across workspaces. Select a row to jump to its conversation. The badge counts parent sessions, not individual helpers. Unread results follow DSH’s reading state, which resets on host restart."
+  }
+}

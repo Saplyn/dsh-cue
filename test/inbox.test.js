@@ -1,0 +1,266 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import pkg from '../package.json' with { type: 'json' };
+
+// Collect the actual bundle's classic-script registrations. These tests only
+// materialize the pure data module, not React or the browser UI.
+const modules = new Map();
+globalThis.window = { __ModuleLoader__: { load(record) {
+  assert.equal(record.id, pkg.name);
+  assert(!modules.has(record.chunk));
+  modules.set(record.chunk, record);
+} } };
+try {
+  await import('../client.js');
+} finally {
+  delete globalThis.window;
+}
+const {
+  inbox, workspaceIndex, openConversation, position, sameInbox, sections, createPopup, afterExit,
+} = modules.get('client.inbox.js').factory();
+const row = (id, extra = {}) => ({ id, displayTitle: id, updatedAt: 0, blank: false, ...extra });
+const child = (id, parentId) => row(id, { parentId, origin: 'subagent' });
+const unread = { completionUnread: true };
+const failed = { ...unread, completionFailed: true };
+const request = kind => ({ pendingInteraction: { kind } });
+const workspaces = workspaceIndex([
+  { title: 'Product', sessionIds: ['one', 'fork'] },
+  { title: 'Labs', sessionIds: ['two'] },
+]);
+
+function select(rows, statuses, projections = {}, excluded = []) {
+  return inbox({
+    ids: rows.filter(r => r.origin !== 'subagent').map(r => r.id),
+    byId: Object.fromEntries(rows.map(r => [r.id, r])),
+    projectionsBySession: Object.fromEntries(Object.entries(projections).map(([id, values]) => [id, { values }])),
+  }, new Map(Object.entries(statuses)), workspaces, new Set(excluded));
+}
+
+test('the bundle owns one UI entry and its scoped, theme-based styles', () => {
+  const entry = modules.get(undefined);
+  assert.equal(typeof entry.factory, 'function');
+  const css = entry.meta().stylesheets['knock.css'].text();
+  assert.match(css, /\.knock-trigger/);
+  assert.match(css, /\.knock-panel/);
+  assert.doesNotMatch(css, /#[a-f0-9]{3,8}\b|\b(?:rgb|hsl)a?\(|var\(--(?!dsw-alias-)/i);
+});
+
+test('the hidden panel sits above its resting position, with motion only when permitted', () => {
+  const css = modules.get(undefined).meta().stylesheets['knock.css'].text();
+  const hidden = css.match(/\.knock-panel\[data-open=false\]\s*\{([^}]+)\}/)[1];
+  assert.match(hidden, /opacity:\s*0;/);
+  assert.match(hidden, /translateY\(-12px\)/);
+  assert.match(hidden, /pointer-events:\s*none/);
+  assert.match(css, /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.knock-panel\s*\{\s*transition: opacity 160ms [^;]*transform 160ms/);
+  assert.doesNotMatch(css, /knock-panel-enter/);
+});
+
+test('exit waits for both properties, handles cancellation and ignores unrelated animations', async () => {
+  const opacity = Promise.withResolvers();
+  const transform = Promise.withResolvers();
+  const events = [];
+  const effects = [
+    { transitionProperty: 'opacity', finished: opacity.promise },
+    { transitionProperty: 'transform', finished: transform.promise },
+    { transitionProperty: 'color', finished: new Promise(() => {}) },
+  ];
+  const dispose = afterExit(effects, () => events.push('disposed'));
+  afterExit(effects, () => events.push('finished'));
+  dispose();
+  opacity.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, []);
+  transform.reject(new Error('transition cancelled'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ['finished']);
+  afterExit([], () => events.push('immediate'));
+  assert.deepEqual(events, ['finished', 'immediate']);
+});
+
+test('closing keeps the last visible rows during navigation, then releases them and unsubscribes', () => {
+  const popup = createPopup();
+  const anchor = {};
+  const changes = [];
+  const dispose = popup.subscribe(() => changes.push(popup.getSnapshot()?.open ?? null));
+  assert.equal(popup.getSnapshot(), null);
+  popup.show({ anchor, groups: [], notice: 'loading' });
+  const groups = select([row('one')], { one: unread });
+  popup.refresh(anchor, groups, null);
+  popup.close(anchor);
+  const leaving = popup.getSnapshot();
+  assert.equal(leaving.open, false);
+  // The selected chat becoming read and the old header unmounting must not
+  // replace the content or start another exit while this one is in flight.
+  popup.refresh(anchor, [], null);
+  popup.close(anchor);
+  assert.equal(popup.getSnapshot(), leaving);
+  assert.equal(leaving.groups, groups);
+  popup.finish(leaving);
+  assert.equal(popup.getSnapshot(), null);
+  dispose();
+  popup.show({ anchor, groups });
+  assert.deepEqual(changes, [true, true, false, null]);
+});
+
+test('an old exit cannot remove a reopened popup, a later exit, or another session’s popup', () => {
+  const popup = createPopup();
+  const first = { anchor: {}, panelId: 'one', groups: [] };
+  const second = { anchor: {}, panelId: 'two', groups: [] };
+  popup.show(first);
+  popup.close(first.anchor);
+  const oldExit = popup.getSnapshot();
+  popup.show(first);
+  popup.finish(oldExit);
+  assert.equal(popup.getSnapshot().open, true);
+  popup.close(first.anchor);
+  const newExit = popup.getSnapshot();
+  popup.finish(oldExit);
+  assert.equal(popup.getSnapshot(), newExit);
+  popup.show(second);
+  popup.close(first.anchor);
+  popup.finish(newExit);
+  assert.equal(popup.getSnapshot().panelId, 'two');
+  assert.equal(popup.getSnapshot().open, true);
+  popup.close(second.anchor);
+  popup.finish(popup.getSnapshot());
+  assert.equal(popup.getSnapshot(), null);
+});
+
+test('working, idle, seen, blank, and missing sessions do not add noise', () => {
+  assert.deepEqual(select([row('a'), row('b'), row('c'), row('d', { blank: true })], {
+    a: { running: true }, b: {}, c: { completionUnread: false }, d: unread, gone: failed,
+  }), []);
+});
+
+test('localizes the default workspace and disambiguates only duplicate names', () => {
+  const names = workspaceIndex([
+    { title: 'app', sessionIds: ['a'], path: '/projects/one/src/app' },
+    { title: 'app', sessionIds: ['b'], path: '/projects/two/src/app' },
+    { title: 'Site', sessionIds: ['c'], path: 'D:\\dev\\blog' },
+    { title: 'Site', sessionIds: ['d'], path: 'E:\\dev\\store' },
+    { title: 'default-workspace', sessionIds: ['e'], path: '/some/default-workspace' },
+  ], '默认工作区');
+  assert.deepEqual([...names.values()], ['one/src/app', 'two/src/app', 'Site (blog)', 'Site (store)', '默认工作区']);
+});
+
+test('orders requests before failures before unread results across workspaces', () => {
+  const groups = select([
+    row('one', { updatedAt: 90 }), row('two', { updatedAt: 15 }),
+    row('three', { updatedAt: 45 }), row('four', { updatedAt: 2 }), row('five'),
+  ], {
+    one: unread, two: { ...request('question'), running: true }, three: failed,
+    four: request('plan-review'), five: request('approval'),
+  });
+  assert.deepEqual(groups.map(g => [g.id, g.workspace, g.rows[0].kind]), [
+    ['two', 'Labs', 'question'], ['four', undefined, 'plan-review'], ['five', undefined, 'approval'],
+    ['three', undefined, 'failed'], ['one', 'Product', 'unread'],
+  ]);
+});
+
+test('viewing a result clears it, but not a question; resolution reveals any remaining unread state', () => {
+  const rows = [row('one', { retainedBy: { mainView: 1 } })];
+  const visible = state => select(rows, { one: state }).flatMap(g => g.rows.map(r => r.kind));
+  assert.deepEqual(visible({ ...unread, ...request('question') }), ['question']);
+  assert.deepEqual(visible({ completionUnread: false, ...request('question') }), ['question']);
+  assert.deepEqual(visible({ ...failed, ...request('approval') }), ['approval']);
+  assert.deepEqual(visible(failed), ['failed']);
+  assert.deepEqual(visible(unread), ['unread']);
+  assert.deepEqual(visible({ completionUnread: false }), []);
+  assert.deepEqual(visible({ pendingInteraction: { kind: 'question', review: [] } }), []);
+  assert.deepEqual(visible(request('custom')), ['input']);
+});
+
+test('groups nested questions, side chats and failures; ignores successful helpers and preserves ordinary forks', () => {
+  const groups = select([
+    row('one', { title: ' Project design ' }), child('helper', 'one'), child('nested', 'helper'),
+    child('other', 'one'), row('side', { origin: 'side', parentId: 'one' }), row('fork', { parentId: 'one' }),
+  ], {
+    one: unread, helper: unread, nested: request('approval'), other: failed, side: unread, fork: unread,
+  }, { helper: { subagentCatalog: [{ id: 'nested', mode: 'continuable', label: 'Review changes' }] } });
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].title, 'Project design');
+  assert.equal(groups[0].workspace, 'Product');
+  assert.deepEqual(groups[0].rows.map(r => r.id), ['nested', 'other', 'one', 'side']);
+  assert.equal(groups[0].rows[0].title, 'Review changes');
+  assert.equal(groups[1].id, 'fork');
+});
+
+test('archiving a parent hides the whole branch, not an independent fork', () => {
+  const rows = [row('one'), child('child', 'one'), child('nested', 'child'), row('fork', { parentId: 'one' })];
+  const states = { one: failed, child: request('approval'), nested: request('question'), fork: unread };
+  assert.deepEqual(select(rows, states, {}, ['one']).map(g => g.id), ['fork']);
+  assert.deepEqual(select(rows, states, {}, ['child'])[0].rows.map(r => r.id), ['one']);
+});
+
+test('missing parents and malformed ancestry stay bounded; external tasks are not jump targets', () => {
+  const groups = select([row('one'), child('remote', 'one'), child('local', 'missing'), child('a', 'b'), child('b', 'a')],
+    { remote: failed, local: request('question'), b: failed },
+    { one: { subagentCatalog: [{ id: 'remote', mode: 'external' }] } });
+  assert.deepEqual(groups.flatMap(g => g.rows.map(r => r.id)), ['local', 'b']);
+});
+
+test('active timed questions survive hiding; replies in either queue and settled answers are not requests', () => {
+  const rows = [row('one')];
+  const active = [{ callId: 'q1', state: 'continued' }, { callId: 'q2', state: 'open' }];
+  const reply = callId => ({ source: { kind: 'user-question-reply', callId } });
+  const projected = inbox => select(rows, {}, { one: { userQuestions: { active }, inbox } });
+  assert.equal(projected({})[0].rows[0].reveal, 'q1');
+  const queue = { 'next-turn': [null, 3, reply('q1')] };
+  assert.equal(projected(queue)[0].rows[0].reveal, 'q2');
+  assert.deepEqual(projected({ ...queue, 'next-step': [reply('q2')] }), []);
+  assert.deepEqual(select(rows, {}, { one: { userQuestions: { active: [], settled: active } } }), []);
+});
+
+test('navigation uses the exact target session and only reopens a hidden question, never answers', () => {
+  const events = [];
+  const ctx = {
+    uiWorkspace: { openSession: id => events.push(['open', id]) },
+    get(name) {
+      assert.equal(name, 'userQuestionPanels');
+      return { reveal: (...args) => events.push(['reveal', ...args]) };
+    },
+  };
+  const rows = [row('one'), child('helper', 'one')];
+  const groups = select(rows, { one: failed }, { helper: { userQuestions: { active: [{ callId: 'q1' }] } } });
+  for (const target of groups[0].rows) openConversation(ctx, target);
+  assert.deepEqual(events, [['open', 'helper'], ['reveal', 'helper', 'q1'], ['open', 'one']]);
+  assert.throws(() => openConversation({ uiWorkspace: { openSession() { throw Error('unavailable'); } } },
+    groups[0].rows[0]), /unavailable/);
+});
+
+test('selector equality ignores irrelevant activity but detects changed content and navigation', () => {
+  const before = select([row('one')], { one: unread });
+  assert(sameInbox(before, select([row('one', { updatedAt: 10 }), row('two')], { one: unread })));
+  assert(!sameInbox(before, select([row('one', { title: 'New' })], { one: unread })));
+  assert(!sameInbox(before, select([row('one')], { one: failed })));
+  assert(!sameInbox(before, []));
+  const question = callId => select([row('one')], {}, { one: { userQuestions: { active: [{ callId }] } } });
+  assert(!sameInbox(question('q1'), question('q2')));
+});
+
+test('panel sections count each family once, by the most urgent row, without splitting or hiding children', () => {
+  const groups = select([
+    row('one'), child('review', 'one'), child('another', 'one'), row('two'), row('three'), row('four'),
+  ], {
+    one: unread, review: request('question'), another: failed, two: request('question'), three: failed, four: unread,
+  });
+  const blocks = sections(groups);
+  assert.deepEqual(blocks.map(({ kind, families }) => [kind, families.length]), [
+    ['question', 2], ['failed', 1], ['unread', 1],
+  ]);
+  assert.deepEqual(blocks[0].families[0].rows.map(r => r.id), ['review', 'another', 'one']);
+  assert.equal(blocks.flatMap(section => section.families).length, groups.length);
+  assert.deepEqual(sections([]), []);
+});
+
+test('dropdown fits the supplied desktop layout, a narrow phone and a split view', () => {
+  assert.deepEqual(position({ right: 1800, bottom: 39 }, 1920, 1080), {
+    width: 324, top: 45, left: 1582, maxHeight: 464,
+  });
+  for (const [width, height, right] of [[320, 420, 215], [390, 844, 280], [1280, 350, 760]]) {
+    const box = position({ right, bottom: 38 }, width, height);
+    assert(box.left >= 12 && box.left + box.width <= width - 12);
+    assert(box.top + box.maxHeight <= height - 12);
+    if (width === 1280) assert.equal(box.left + box.width, right);
+  }
+});
