@@ -1,13 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
-  <defs>
-    <linearGradient id="knock-bell" x1="13" y1="7" x2="23" y2="29" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#64BFFF"/>
-      <stop offset="1" stop-color="#4A65E8"/>
-    </linearGradient>
-  </defs>
-  <g fill="url(#knock-bell)">
-    <path d="M16.5 8a1.5 1.5 0 0 1 3 0v.85A7.5 7.5 0 0 1 25.5 16v1.3c0 2.85 2.6 4.35 2.6 5.9 0 .83-.67 1.5-1.5 1.5H9.4c-.83 0-1.5-.67-1.5-1.5 0-1.55 2.6-3.05 2.6-5.9V16a7.5 7.5 0 0 1 6-7.15Z"/>
-    <path d="M15 26.4h6a3.02 3.02 0 0 1-6 0Z"/>
+  <!-- lucide:computer (ISC); see LICENSE.lucide. -->
+  <g transform="translate(6 6)" stroke="#5B7CDA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 18h6M6 18h.01M8 6h1"/>
+    <rect x="2" y="14" width="20" height="8" rx="2"/>
+    <rect x="4" y="2" width="16" height="12" rx="2"/>
   </g>
-  <path d="M7.1 15.2A11 11 0 0 1 10 8.9m18.9 6.3A11 11 0 0 0 26 8.9" stroke="url(#knock-bell)" stroke-width="2" stroke-linecap="round"/>
 </svg>

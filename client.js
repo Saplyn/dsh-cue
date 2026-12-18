@@ -1,7 +1,7 @@
 // This is a classic DSH client bundle. Keep the model and UI in one download;
 // the package-local module also lets Node exercise the model without a browser.
 window.__ModuleLoader__.load({
-  id: 'dsh-knock',
+  id: 'dsh-cue',
   chunk: 'client.inbox.js',
   factory() {
     const isChild = row => row.origin === 'subagent' || row.origin === 'side';
@@ -55,13 +55,13 @@ window.__ModuleLoader__.load({
       // Reopening a transcript's read-only answer card also publishes a card.
       if (request && request.review === undefined) {
         const kind = ['approval', 'question', 'plan-review'].includes(request.kind) ? request.kind : 'input';
-        return { kind, priority: 0 };
+        return { kind, priority: 0, key: request.callId ?? request.key };
       }
       const question = unanswered(values);
-      if (question) return { kind: 'question', priority: 0, reveal: question.callId };
+      if (question) return { kind: 'question', priority: 0, reveal: question.callId, key: question.callId };
 
       // DSH acknowledges the loaded conversation in a visible, focused window.
-      // Never clear an item just because the user opened Knock or clicked a row.
+      // Never clear an item just because the user opened dsh-cue or clicked a row.
       if (!status?.completionUnread) return null;
       if (status.completionFailed) return { kind: 'failed', priority: 1 };
       if (session.origin === 'subagent' || session.blank) return null;
@@ -146,7 +146,7 @@ window.__ModuleLoader__.load({
           && group.rows.length === next.rows.length && group.rows.every((row, j) => {
             const other = next.rows[j];
             return row.id === other.id && row.title === other.title && row.running === other.running
-              && row.kind === other.kind && row.reveal === other.reveal;
+              && row.kind === other.kind && row.key === other.key && row.reveal === other.reveal;
           });
       });
     }
@@ -183,11 +183,58 @@ window.__ModuleLoader__.load({
       return same >= 0 ? same : Math.min(previous.index, keys.length - 1);
     }
 
+    // Attention entries notify once per new request or result. Running rows are
+    // informational and never notify. The key includes the request identity so
+    // a new question in the same session is not mistaken for the previous one.
+    function attentionEntries(groups) {
+      const entries = [];
+      for (const group of groups) {
+        for (const row of group.rows) {
+          if (row.kind === 'running') continue;
+          entries.push({
+            key: `${row.id}:${row.kind}:${row.key ?? row.reveal ?? ''}`,
+            row, group,
+          });
+        }
+      }
+      return entries;
+    }
+
+    function attentionKeySet(entries) {
+      return new Set(entries.map(entry => entry.key));
+    }
+
+    // Baseline is silent; only entries whose key was absent from the prior
+    // snapshot become fresh notifications.
+    function newAttention(known, entries) {
+      return known === null ? [] : entries.filter(entry => !known.has(entry.key));
+    }
+
+    function mainSessionId(list) {
+      return Object.values(list.byId).find(row => (row.retainedBy?.mainView ?? 0) > 0)?.id;
+    }
+
+    // A focused window viewing the affected session already shows the request.
+    // A hidden tab or another session yields a notification.
+    function shouldNotifyAttention({ hidden, focused, currentId, rowId }) {
+      return hidden || !focused || rowId !== currentId;
+    }
+
+    function titlePrefix(count) {
+      return count > 0 ? `(${count}) ` : '';
+    }
+
+    function applyAttentionTitle(current, previousPrefix, count) {
+      const base = previousPrefix && current.startsWith(previousPrefix)
+        ? current.slice(previousPrefix.length) : current;
+      return `${titlePrefix(count)}${base}`;
+    }
+
     function position(rect, width, height) {
       const margin = 14;
       const size = Math.max(0, Math.min(324, width - 2 * margin));
-      // Use the right gutter when the bell is near the window edge. Otherwise
-      // align to the bell (e.g. when a wide file pane is open on its right).
+      // Use the right gutter when the button is near the window edge. Otherwise
+      // align to the button (e.g. when a wide file pane is open on its right).
       const right = width - rect.right < size / 2 ? margin : width - rect.right;
       const top = Math.max(margin, rect.bottom + 6);
       return {
@@ -196,7 +243,7 @@ window.__ModuleLoader__.load({
       };
     }
 
-    // The bell is session-scoped. The popup lives in the shell so switching
+    // The button is session-scoped. The popup lives in the shell so switching
     // sessions can start immediately without tearing down the closing frame.
     function createPopup() {
       let view = null;
@@ -242,24 +289,27 @@ window.__ModuleLoader__.load({
 
     return {
       inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, recoveryIndex, position, createPopup, afterExit,
+      attentionEntries, attentionKeySet, newAttention, mainSessionId, shouldNotifyAttention, titlePrefix, applyAttentionTitle,
     };
   },
 });
 
 window.__ModuleLoader__.load({
-  id: 'dsh-knock',
+  id: 'dsh-cue',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } = React;
+    const { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } = React;
     const {
       inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, recoveryIndex, position, createPopup, afterExit,
+      attentionEntries, attentionKeySet, newAttention, mainSessionId, shouldNotifyAttention, titlePrefix, applyAttentionTitle,
     } = require('./client.inbox.js');
     const slot = 'conversation.session.header.utilities';
-    const ns = 'dsh-knock';
+    const ns = 'dsh-cue';
     const copy = {
       en: {
-        title: 'Agent inbox', bell: 'Agent inbox ({count})', show: 'Show agent inbox', empty: 'You’re all caught up',
+        title: ns, show: 'dsh-cue: agent activity', empty: 'You’re all caught up',
+        trigger: 'dsh-cue: agent activity (sessions needing attention: {count})',
         'section.approval': 'Approvals', 'section.question': 'Questions', 'section.plan-review': 'Plan reviews',
         'section.input': 'Needs input', 'section.failed': 'Failed', 'section.unread': 'Unread results', 'section.running': 'Running',
         approval: 'Approval', question: 'Question', 'plan-review': 'Plan review',
@@ -268,9 +318,12 @@ window.__ModuleLoader__.load({
         loading: 'Loading sessions…', offline: 'Some session statuses may be out of date.',
         workspaceError: 'Workspace information may be out of date.',
         error: 'Could not open this conversation. Try again.',
+        'notify.title': '{title} needs attention',
+        'notify.liveMany': '{count} sessions need attention, including {title}',
       },
       zh: {
-        title: '会话提醒', bell: '会话提醒（{count}）', show: '显示会话提醒', empty: '暂无待处理事项',
+        title: ns, show: 'dsh-cue：代理活动', empty: '暂无待处理事项',
+        trigger: 'dsh-cue：代理活动（待关注会话：{count}）',
         'section.approval': '待审批', 'section.question': '待回答', 'section.plan-review': '待审核计划',
         'section.input': '待处理', 'section.failed': '执行失败', 'section.unread': '未读结果', 'section.running': '正在运行',
         approval: '待审批', question: '待回答', 'plan-review': '待审核计划',
@@ -279,11 +332,149 @@ window.__ModuleLoader__.load({
         loading: '正在加载会话…', offline: '部分会话状态可能不是最新状态。',
         workspaceError: '工作区信息可能不是最新状态。',
         error: '无法打开此会话，请重试。',
+        'notify.title': '{title} 需要你关注',
+        'notify.liveMany': '{count} 个会话需要你关注，包括 {title}',
       },
     };
 
+    let permissionRequested = false;
+    function requestNotificationPermission() {
+      if (permissionRequested || typeof Notification !== 'function' || Notification.permission !== 'default') return;
+      permissionRequested = true;
+      try {
+        const request = Notification.requestPermission();
+        Promise.resolve(request).then(
+          result => { if (result === 'default') permissionRequested = false; },
+          () => { permissionRequested = false; },
+        );
+      } catch {}
+    }
+
+    function useAttentionVisibility() {
+      const read = () => typeof document === 'undefined'
+        ? { hidden: false, focused: true }
+        : { hidden: document.visibilityState === 'hidden', focused: document.hasFocus() };
+      const [state, setState] = useState(read);
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof document === 'undefined') return;
+        const sync = () => {
+          const next = read();
+          setState(previous => previous.hidden === next.hidden && previous.focused === next.focused ? previous : next);
+        };
+        sync();
+        document.addEventListener('visibilitychange', sync);
+        window.addEventListener('focus', sync);
+        window.addEventListener('blur', sync);
+        return () => {
+          document.removeEventListener('visibilitychange', sync);
+          window.removeEventListener('focus', sync);
+          window.removeEventListener('blur', sync);
+        };
+      }, []);
+      return state;
+    }
+
+    function useAttentionTitle(count) {
+      useLayoutEffect(() => {
+        if (typeof document === 'undefined' || count <= 0) return;
+        let prefix = '';
+        const apply = () => {
+          const current = document.title;
+          const next = applyAttentionTitle(current, prefix, count);
+          if (next !== current) document.title = next;
+          prefix = titlePrefix(count);
+        };
+        apply();
+        const observed = document.head ?? document.documentElement;
+        if (!observed || typeof MutationObserver === 'undefined') {
+          return () => {
+            if (prefix && document.title.startsWith(prefix)) document.title = document.title.slice(prefix.length);
+          };
+        }
+        const observer = new MutationObserver(apply);
+        observer.observe(observed, { subtree: true, childList: true, characterData: true });
+        return () => {
+          observer.disconnect();
+          if (prefix && document.title.startsWith(prefix)) document.title = document.title.slice(prefix.length);
+        };
+      }, [count]);
+    }
+
+    function useAttentionWatcher({ useSessions, useSessionStatus, useWorkspaces, useCueReady, jump, t }) {
+      const statuses = useSessionStatus(table => table);
+      const items = useWorkspaces(state => state.items);
+      const archive = useWorkspaces(state => state.archivedSessionIds);
+      const listReady = useSessions(state => state.phase === 'ready');
+      const workspaceReady = useWorkspaces(state => state.phase === 'ready' && state.state !== 'error');
+      const readingReady = useCueReady(value => value);
+      const defaultName = t('workspace.defaultName');
+      const names = useMemo(() => workspaceIndex(items, defaultName), [items, defaultName]);
+      const archived = useMemo(() => new Set(archive), [archive]);
+      const select = useCallback(list => inbox(list, statuses, names, archived), [statuses, names, archived]);
+      const groups = useSessions(select, sameInbox);
+      const currentId = useSessions(mainSessionId);
+      const entries = useMemo(() => attentionEntries(groups), [groups]);
+      const count = attentionCount(groups);
+      const known = useRef(null);
+      const active = useRef(new Map());
+      const ready = listReady && workspaceReady && readingReady;
+      const { hidden, focused } = useAttentionVisibility();
+      const [live, setLive] = useState('');
+
+      useEffect(() => {
+        if (!ready) return;
+        const keys = attentionKeySet(entries);
+        if (known.current === null) {
+          known.current = keys;
+          return;
+        }
+        const fresh = newAttention(known.current, entries);
+        known.current = keys;
+        for (const [key, item] of active.current) {
+          if (!keys.has(key) || (!hidden && focused && item.rowId === currentId)) {
+            item.notification.close();
+            active.current.delete(key);
+          }
+        }
+        if (!fresh.length) return;
+        setLive(fresh.length === 1
+          ? t('notify.title', { title: fresh[0].row.title })
+          : t('notify.liveMany', { count: fresh.length, title: fresh[0].row.title }));
+        for (const entry of fresh) {
+          if (!shouldNotifyAttention({ hidden, focused, currentId, rowId: entry.row.id })) continue;
+          if (typeof Notification !== 'function' || Notification.permission !== 'granted') continue;
+          try {
+            const context = entry.row.id === entry.group.id
+              ? (entry.group.workspace || t('ungrouped'))
+              : `${entry.group.title} · ${entry.group.workspace || t('ungrouped')}`;
+            const notification = new Notification(t('notify.title', { title: entry.row.title }), {
+              body: `${t(entry.row.kind)} · ${context}`,
+              tag: `${ns}:${entry.row.id}`,
+            });
+            notification.onclick = () => {
+              try { window.focus(); } catch {}
+              try { jump(entry.row); } catch {}
+              notification.close();
+              active.current.delete(entry.key);
+            };
+            notification.onclose = () => {
+              if (active.current.get(entry.key)?.notification === notification) active.current.delete(entry.key);
+            };
+            active.current.set(entry.key, { notification, rowId: entry.row.id });
+          } catch {}
+        }
+      }, [ready, entries, currentId, hidden, focused, jump, t]);
+
+      useEffect(() => () => {
+        for (const item of active.current.values()) item.notification.close();
+        active.current.clear();
+      }, []);
+
+      useAttentionTitle(count);
+      return live;
+    }
+
     const glyphs = {
-      bell: 'M18 9a6 6 0 0 0-12 0c0 5-2.5 5.8-2.5 8 0 .6.5 1 1 1h15c.5 0 1-.4 1-1 0-2.2-2.5-3-2.5-8ZM10 21a3 3 0 0 0 4 0M12 2v1',
       arrow: 'm9 5.5 6.5 6.5L9 18.5',
       folder: 'M2.5 5.5a1 1 0 0 1 1-1H9l2.5 3h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-17a1 1 0 0 1-1-1zM3 10h18',
     };
@@ -294,11 +485,21 @@ window.__ModuleLoader__.load({
       }, h('path', { d: glyphs[name] }));
     }
 
+    // lucide:computer (ISC), also used in icon.svg. See LICENSE.lucide.
+    function computerIcon() {
+      return h('svg', {
+        width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      }, h('path', { d: 'M12 18h6M6 18h.01M8 6h1' }),
+      h('rect', { x: 2, y: 14, width: 20, height: 8, rx: 2 }),
+      h('rect', { x: 4, y: 2, width: 16, height: 12, rx: 2 }));
+    }
+
     function statusIcon(kind) {
       if (kind === 'running') {
-        return h('span', { className: 'knock-status', 'data-kind': kind, 'aria-hidden': true },
+        return h('span', { className: 'cue-status', 'data-kind': kind, 'aria-hidden': true },
           h('svg', {
-            className: 'knock-spinner', width: 14, height: 14, viewBox: '0 0 16 16',
+            className: 'cue-spinner', width: 14, height: 14, viewBox: '0 0 16 16',
             fill: 'none', stroke: 'currentColor', strokeWidth: 4 / 3,
           }, h('circle', { cx: 8, cy: 8, r: 6.33, opacity: 0.25 }),
           h('path', { d: 'M8 1.67A6.33 6.33 0 0 1 14.33 8', strokeLinecap: 'round' })));
@@ -309,7 +510,7 @@ window.__ModuleLoader__.load({
         idle: 'M5.4 8h5.2',
       };
       const mark = marks[kind];
-      return h('span', { className: 'knock-status', 'data-kind': kind, 'aria-hidden': true },
+      return h('span', { className: 'cue-status', 'data-kind': kind, 'aria-hidden': true },
         h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none' },
           mark ? h('g', { stroke: 'currentColor', strokeWidth: 4 / 3, strokeLinecap: 'round', strokeLinejoin: 'round' },
             h('circle', { cx: 8, cy: 8, r: 19 / 3 }), h('path', { d: mark }))
@@ -320,7 +521,7 @@ window.__ModuleLoader__.load({
     }
 
     function Count({ count }) {
-      return h('span', { className: 'knock-count' }, count);
+      return h('span', { className: 'cue-count' }, count);
     }
 
     function Group({ group, current, t, choose, preview }) {
@@ -328,10 +529,10 @@ window.__ModuleLoader__.load({
       const workspace = group.workspace || t('ungrouped');
       const heading = `${group.title} · ${workspace}`;
       return h('div', { role: grouped ? 'group' : undefined, 'aria-label': grouped ? heading : undefined },
-        grouped && h('div', { className: 'knock-parent', title: heading },
+        grouped && h('div', { className: 'cue-parent', title: heading },
           icon('folder'),
-          h('span', { className: 'knock-clip', dir: 'auto' }, group.title),
-          h('span', { className: 'knock-clip knock-meta', dir: 'auto' }, workspace)),
+          h('span', { className: 'cue-clip', dir: 'auto' }, group.title),
+          h('span', { className: 'cue-clip cue-meta', dir: 'auto' }, workspace)),
         group.rows.map(row => {
           const title = grouped && row.id === group.id ? t('main') : row.title;
           const context = grouped ? heading : workspace;
@@ -342,8 +543,8 @@ window.__ModuleLoader__.load({
           const label = `${title} · ${reason} · ${context}`;
           const details = { title, context, reason, kind: row.kind };
           return h('button', {
-            type: 'button', key: row.id, className: 'knock-row',
-            'data-knock-focus': `session:${row.id}`,
+            type: 'button', key: row.id, className: 'cue-row',
+            'data-cue-focus': `session:${row.id}`,
             'aria-current': current === row.id ? 'page' : undefined,
             'aria-label': label, title: preview ? undefined : label,
             onPointerEnter: event => {
@@ -356,19 +557,19 @@ window.__ModuleLoader__.load({
             onBlur: preview?.hide,
             onClick: () => choose(row),
           }, statusIcon(row.kind),
-          h('span', { className: 'knock-clip knock-name', dir: 'auto' }, title),
-          h('span', { className: 'knock-clip knock-meta', dir: 'auto' }, alsoRunning ? `${t('running')} · ${meta}` : meta),
-          h('span', { className: 'knock-arrow' }, icon('arrow', 14)));
+          h('span', { className: 'cue-clip cue-name', dir: 'auto' }, title),
+          h('span', { className: 'cue-clip cue-meta', dir: 'auto' }, alsoRunning ? `${t('running')} · ${meta}` : meta),
+          h('span', { className: 'cue-arrow' }, icon('arrow', 14)));
         }));
     }
 
     function Section({ kind, families, count, ...props }) {
       const [expanded, setExpanded] = useState(true);
       const label = props.t(`section.${kind}`);
-      return h('section', { className: 'knock-section', 'aria-label': label },
+      return h('section', { className: 'cue-section', 'aria-label': label },
         h('button', {
-          type: 'button', className: 'knock-head', 'aria-expanded': expanded,
-          'data-knock-focus': `section:${kind}`,
+          type: 'button', className: 'cue-head', 'aria-expanded': expanded,
+          'data-cue-focus': `section:${kind}`,
           onClick: () => {
             props.preview?.dismiss();
             setExpanded(value => !value);
@@ -412,7 +613,7 @@ window.__ModuleLoader__.load({
         setOffset(Math.max(8, Math.min(top, height - ref.current.offsetHeight - 8)));
       }, [top, height, title, context, reason]);
       return h('div', {
-        className: 'knock-details', ref, 'aria-hidden': true,
+        className: 'cue-details', ref, 'aria-hidden': true,
         style: { left: panelStyle.left - 252, top: offset },
         onPointerEnter: preview.cancel, onPointerLeave: preview.hide,
       }, renderFactorySlot('conversation.session.panel.details', {
@@ -429,7 +630,7 @@ window.__ModuleLoader__.load({
       const { width, height } = viewport;
       const preview = usePreview(groups, style, t);
       const canPreview = open && style.left >= 260;
-      // Commit the hidden position before measuring the bell. The next layout
+      // Commit the hidden position before measuring the button. The next layout
       // pass reveals the positioned panel, even without CSS @starting-style.
       useLayoutEffect(() => { void panel.current.offsetWidth; }, []);
       useLayoutEffect(() => {
@@ -467,15 +668,15 @@ window.__ModuleLoader__.load({
         if (!open || style.visibility) return;
         const active = element.ownerDocument.activeElement;
         if (element.contains(active) && active !== element) return;
-        const buttons = Array.from(element.querySelectorAll('[data-knock-focus]'));
-        const index = recoveryIndex(buttons.map(button => button.dataset.knockFocus), focus.current);
+        const buttons = Array.from(element.querySelectorAll('[data-cue-focus]'));
+        const index = recoveryIndex(buttons.map(button => button.dataset.cueFocus), focus.current);
         (buttons[index] ?? element).focus();
       }, [style, groups, open]);
 
       function rememberFocus(event) {
-        const buttons = Array.from(panel.current.querySelectorAll('[data-knock-focus]'));
+        const buttons = Array.from(panel.current.querySelectorAll('[data-cue-focus]'));
         const index = buttons.indexOf(event.target);
-        if (index >= 0) focus.current = { index, key: event.target.dataset.knockFocus };
+        if (index >= 0) focus.current = { index, key: event.target.dataset.cueFocus };
       }
 
       function onKeyDown(event) {
@@ -506,15 +707,15 @@ window.__ModuleLoader__.load({
 
       return h('div', {
         ref: panel, id: panelId, role: 'dialog', 'aria-label': t('title'), tabIndex: -1,
-        className: 'knock-panel', style, inert: !open, 'data-open': open && !style.visibility,
+        className: 'cue-panel', style, inert: !open, 'data-open': open && !style.visibility,
         onKeyDown: open ? onKeyDown : undefined, onFocus: rememberFocus,
       },
-      error && h('div', { className: 'knock-note', role: 'alert' }, statusIcon('failed'), t('error')),
-      h('div', { className: 'knock-list', onScroll: preview.dismiss },
-        notice && groups.length > 0 && h('div', { className: 'knock-note', role: 'status' }, t(notice)),
-        !groups.length && h('section', { className: 'knock-section' },
-          h('div', { className: 'knock-head' }, t('title'), !notice && h(Count, { count: 0 })),
-          h('div', { className: 'knock-note', role: 'status' },
+      error && h('div', { className: 'cue-note', role: 'alert' }, statusIcon('failed'), t('error')),
+      h('div', { className: 'cue-list', onScroll: preview.dismiss },
+        notice && groups.length > 0 && h('div', { className: 'cue-note', role: 'status' }, t(notice)),
+        !groups.length && h('section', { className: 'cue-section' },
+          h('div', { className: 'cue-head' }, t('title'), !notice && h(Count, { count: 0 })),
+          h('div', { className: 'cue-note', role: 'status' },
             statusIcon(notice && notice !== 'loading' ? 'input' : 'idle'), t(notice || 'empty'))),
         sections(groups).map(section => h(Section, {
           key: section.kind, ...section, current, choose, t, preview: canPreview ? preview : null,
@@ -522,7 +723,7 @@ window.__ModuleLoader__.load({
       canPreview && preview.card && h(Details, { preview, panelStyle: style, renderFactorySlot, height }));
     }
 
-    function Bell({ anchor, open, setOpen, count, label, tip, panelId, Portal, viewport }) {
+    function CueButton({ anchor, open, setOpen, count, label, tip, panelId, Portal, viewport }) {
       const [tooltip, setTooltip] = useState(null);
       const timer = useRef(null);
       const cancel = useCallback(() => clearTimeout(timer.current), []);
@@ -543,7 +744,7 @@ window.__ModuleLoader__.load({
 
       return h(React.Fragment, null,
         h('button', {
-          type: 'button', ref: anchor, className: 'knock-trigger',
+          type: 'button', ref: anchor, className: 'cue-trigger',
           'aria-haspopup': 'dialog', 'aria-expanded': open, 'aria-controls': open ? panelId : undefined,
           'aria-label': label, onClick: () => setOpen(!open),
           onPointerEnter: event => {
@@ -556,19 +757,19 @@ window.__ModuleLoader__.load({
             if (event.key === 'Escape') hide();
             if (event.key === 'ArrowDown') { event.preventDefault(); setOpen(true); }
           },
-        }, icon('bell', 16), count > 0 && h(Count, { count: count > 99 ? '99+' : count })),
+        }, computerIcon(), count > 0 && h(Count, { count: count > 99 ? '99+' : count })),
         !open && tooltip && h(Portal, null, h('span', {
-          className: 'knock-tooltip', 'aria-hidden': true, style: tooltip,
+          className: 'cue-tooltip', 'aria-hidden': true, style: tooltip,
         }, tip)));
     }
 
-    function Knock({ useSessions, useSessionStatus, useWorkspaces, useKnockReady, useKnockPopup,
+    function Cue({ useSessions, useSessionStatus, useWorkspaces, useCueReady, useCuePopup,
       useDocumentPortal, useDocumentViewport, sessionId, popup, t }) {
       const Portal = useDocumentPortal();
       const viewport = useDocumentViewport();
       const anchor = useRef(null);
       const panelId = useId();
-      const open = useKnockPopup(view => view?.anchor === anchor && view.open);
+      const open = useCuePopup(view => view?.anchor === anchor && view.open);
       const statuses = useSessionStatus(table => table);
       const items = useWorkspaces(state => state.items);
       const archive = useWorkspaces(state => state.archivedSessionIds);
@@ -580,25 +781,30 @@ window.__ModuleLoader__.load({
       const loading = useSessions(state => state.phase === 'pending');
       const workspaceNotice = useWorkspaces(state => state.state === 'error'
         ? 'workspaceError' : state.phase === 'pending' ? 'loading' : null);
-      const ready = useKnockReady(value => value);
+      const ready = useCueReady(value => value);
       const notice = loading ? 'loading' : workspaceNotice || (!ready && 'offline');
       useLayoutEffect(() => () => popup.close(anchor), [popup, anchor]);
       useLayoutEffect(() => {
         popup.refresh(anchor, groups, notice);
       }, [popup, anchor, groups, notice]);
       function setOpen(next) {
-        if (next) popup.show({ anchor, panelId, current: sessionId, groups, notice });
+        if (next) {
+          requestNotificationPermission();
+          popup.show({ anchor, panelId, current: sessionId, groups, notice });
+        }
         else popup.close(anchor);
       }
       const count = attentionCount(groups);
-      return h(Bell, { anchor, open, setOpen, count, label: t('bell', { count }), tip: t('show'), panelId, Portal, viewport });
+      return h(CueButton, { anchor, open, setOpen, count, label: t('trigger', { count }), tip: t('show'), panelId, Portal, viewport });
     }
 
-    function PopupLayer({ useKnockPopup, popup, useDocumentPortal, useDocumentViewport, jump, t, renderFactorySlot }) {
+    function PopupLayer({ useSessions, useSessionStatus, useWorkspaces, useCueReady, useCuePopup,
+      popup, useDocumentPortal, useDocumentViewport, jump, t, renderFactorySlot }) {
       const Portal = useDocumentPortal();
       const viewport = useDocumentViewport();
-      const view = useKnockPopup(value => value);
+      const view = useCuePopup(value => value);
       const anchor = view?.anchor;
+      const live = useAttentionWatcher({ useSessions, useSessionStatus, useWorkspaces, useCueReady, jump, t });
       const close = useCallback(restore => {
         popup.close(anchor);
         if (restore) anchor.current?.focus({ preventScroll: true });
@@ -609,63 +815,75 @@ window.__ModuleLoader__.load({
         event.stopPropagation();
         close(true);
       }, [close]);
-      if (!view) return null;
-      return h(Portal, { onKeyDownCapture: view.open ? escape : undefined },
-        h(Dropdown, { key: view.panelId, view, popup, close, jump, t, viewport, renderFactorySlot }));
+      return h(React.Fragment, null,
+        h('span', { className: 'cue-sr-only', role: 'status', 'aria-live': 'polite', 'aria-atomic': true }, live),
+        view && h(Portal, { onKeyDownCapture: view.open ? escape : undefined },
+          h(Dropdown, { key: view.panelId, view, popup, close, jump, t, viewport, renderFactorySlot })));
     }
 
     return {
       inject: ['slots', 'locale', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace'],
       apply(ctx) {
         const popup = createPopup();
-        ctx.effect(() => ctx.locale.register(ns, copy), 'dsh-knock: translations');
+        ctx.effect(() => ctx.locale.register(ns, copy), `${ns}: translations`);
         ctx.slots.inject(slot, () => ctx.slots.register({
-          name: slot, id: ns, registrant: 'dsh-knock/bell', order: -20, locale: ns,
+          name: slot, id: ns, registrant: `${ns}/activity-toolbar`, order: -20, locale: ns,
           inject: () => ({
-            hooks: { knockReady: ctx.uiSession.sessionStatus.readingReady, knockPopup: popup }, popup,
+            hooks: { cueReady: ctx.uiSession.sessionStatus.readingReady, cuePopup: popup }, popup,
           }),
-        }, Knock));
+        }, Cue));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay', id: ns, registrant: 'dsh-knock/live-activity-popup', locale: ns,
-          inject: () => ({ hooks: { knockPopup: popup }, popup, jump: row => openConversation(ctx, row) }),
+          name: 'shell.overlay', id: ns, registrant: `${ns}/live-activity-popup`, locale: ns,
+          inject: () => ({
+            hooks: { cuePopup: popup, cueReady: ctx.uiSession.sessionStatus.readingReady },
+            popup, jump: row => openConversation(ctx, row),
+          }),
         }, PopupLayer));
       },
     };
   },
   meta() {
-    return { stylesheets: { 'knock.css': { text: () => `
-      .knock-trigger, .knock-head, .knock-row, .knock-note, .knock-parent {
+    return { stylesheets: { 'cue.css': { text: () => `
+      .cue-trigger, .cue-head, .cue-row, .cue-note, .cue-parent {
         display: flex; align-items: center; box-sizing: border-box; min-width: 0;
         margin: 0; border: 0; border-radius: 8px; background: transparent;
         font: inherit; text-align: start; color: inherit;
       }
-      .knock-trigger, button.knock-head, .knock-row { cursor: pointer; }
-      .knock-trigger {
+      .cue-trigger, button.cue-head, .cue-row { cursor: pointer; }
+      .cue-trigger {
         display: inline-flex; flex: none; justify-content: center; vertical-align: middle;
         min-width: 28px; height: 28px; gap: 5px; padding: 0 6px; color: var(--dsw-alias-label-secondary);
       }
-      .knock-trigger[aria-expanded=true] {
+      .cue-trigger[aria-expanded=true] {
         background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-border-l1));
         color: var(--dsw-alias-label-primary);
       }
-      .knock-tooltip {
+      .cue-tooltip {
         position: fixed; z-index: 1100; transform: translateX(-50%); width: max-content;
         box-sizing: border-box; padding: 3px 7px; border-radius: 8px; pointer-events: none;
         font-size: 13px; line-height: 20px; overflow-wrap: anywhere;
         background: var(--dsw-alias-tooltip-bg, var(--dsw-alias-label-primary));
         color: var(--dsw-alias-tooltip-label, var(--dsw-alias-bg-base));
       }
-      .knock-trigger:focus-visible, .knock-head:focus-visible, .knock-row:focus-visible {
+      .cue-trigger:focus-visible, .cue-head:focus-visible, .cue-row:focus-visible {
         outline: 2px solid var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary)); outline-offset: -2px;
       }
-      .knock-count {
+      .cue-count {
         display: inline-flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box;
         height: 16px; min-width: 16px; padding: 0 5px; border-radius: 999px;
         font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; line-height: 16px;
         background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-border-l1));
         color: var(--dsw-alias-label-secondary);
       }
-      .knock-panel, .knock-details {
+      /* Only the toolbar notification should stand out. Mix the native blue
+         toward the primary ink so the small digits keep contrast in both themes. */
+      .cue-trigger > .cue-count {
+        background: var(--dsw-alias-label-primary);
+        background: color-mix(in srgb, var(--dsw-alias-state-business-primary, var(--dsw-alias-label-primary)) 90%, var(--dsw-alias-label-primary));
+        color: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-base));
+        font-weight: 700;
+      }
+      .cue-panel, .cue-details {
         position: fixed; z-index: 1100; box-sizing: border-box; border: 0; border-radius: 16px;
         font: inherit; font-size: 13px; line-height: 20px; font-weight: 400; text-align: start;
         background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
@@ -674,8 +892,8 @@ window.__ModuleLoader__.load({
           0 0 20px color-mix(in srgb, var(--dsw-alias-bg-mask-2, var(--dsw-alias-border-l2)) 36%, transparent);
         pointer-events: auto;
       }
-      .knock-panel { display: flex; flex-direction: column; outline: none; }
-      .knock-list {
+      .cue-panel { display: flex; flex-direction: column; outline: none; }
+      .cue-list {
         box-sizing: border-box; min-height: 0; overflow-x: hidden; overflow-y: auto;
         overscroll-behavior: contain; scrollbar-gutter: stable; border-radius: inherit;
         --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2, var(--dsw-alias-border-l2));
@@ -684,70 +902,74 @@ window.__ModuleLoader__.load({
         border-right: 2px solid transparent; padding: 6px 1px 6px 8px;
       }
       @supports not selector(::-webkit-scrollbar) {
-        .knock-list { scrollbar-width: thin; padding-right: 6px; scrollbar-gutter: auto; }
+        .cue-list { scrollbar-width: thin; padding-right: 6px; scrollbar-gutter: auto; }
       }
-      .knock-section { padding: 4px 0 6px; }
-      .knock-section + .knock-section {
+      .cue-section { padding: 4px 0 6px; }
+      .cue-section + .cue-section {
         margin-top: 2px; padding-top: 8px; border-top: .5px solid var(--dsw-alias-border-l2);
       }
-      .knock-head {
+      .cue-head {
         width: 100%; min-height: 24px; gap: 6px; padding: 0 6px; color: var(--dsw-alias-label-secondary);
         font-size: 12px; line-height: 18px; font-weight: 500;
       }
-      .knock-head svg, .knock-meta, .knock-arrow {
+      .cue-head svg, .cue-meta, .cue-arrow {
         color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
       }
-      .knock-head[aria-expanded=true] svg { transform: rotate(90deg); }
-      .knock-row, .knock-parent, .knock-note { width: 100%; min-height: 28px; gap: 8px; padding: 4px 6px; }
-      .knock-status, .knock-arrow, .knock-parent > svg {
+      .cue-head[aria-expanded=true] svg { transform: rotate(90deg); }
+      .cue-row, .cue-parent, .cue-note { width: 100%; min-height: 28px; gap: 8px; padding: 4px 6px; }
+      .cue-sr-only {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; border: 0;
+        overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap;
+      }
+      .cue-status, .cue-arrow, .cue-parent > svg {
         display: grid; place-items: center; flex: none; width: 16px; height: 20px;
       }
-      .knock-status { color: var(--dsw-alias-state-warn-primary); }
-      .knock-status[data-kind=failed] { color: var(--dsw-alias-state-error-primary); }
-      .knock-status[data-kind=unread] { color: var(--dsw-alias-state-success-primary); }
-      .knock-status[data-kind=idle] { color: var(--dsw-alias-label-secondary); }
-      .knock-status[data-kind=running] { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
-      .knock-clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-      .knock-name, .knock-parent > span:first-of-type { flex: 1; }
-      .knock-meta {
+      .cue-status { color: var(--dsw-alias-state-warn-primary); }
+      .cue-status[data-kind=failed] { color: var(--dsw-alias-state-error-primary); }
+      .cue-status[data-kind=unread] { color: var(--dsw-alias-state-success-primary); }
+      .cue-status[data-kind=idle] { color: var(--dsw-alias-label-secondary); }
+      .cue-status[data-kind=running] { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+      .cue-clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+      .cue-name, .cue-parent > span:first-of-type { flex: 1; }
+      .cue-meta {
         flex: none; max-width: 34%; font-size: 12px; line-height: 20px;
         color: color-mix(in srgb, var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)) 82%, var(--dsw-alias-label-primary));
       }
-      .knock-parent { color: var(--dsw-alias-label-secondary); }
-      .knock-parent ~ .knock-row { padding-inline-start: 22px; }
-      .knock-note[role=alert] { padding: 10px 14px 0; }
-      .knock-details {
+      .cue-parent { color: var(--dsw-alias-label-secondary); }
+      .cue-parent ~ .cue-row { padding-inline-start: 22px; }
+      .cue-note[role=alert] { padding: 10px 14px 0; }
+      .cue-details {
         width: 244px; max-height: calc(100vh - 16px); padding: 12px 16px;
         overflow-wrap: anywhere; overflow-y: auto; overscroll-behavior: contain;
       }
       @media (hover: hover) {
-        .knock-head[aria-expanded=true]:not(:hover):not(:focus-visible) svg { opacity: 0; }
-        .knock-trigger:hover, .knock-row:hover {
+        .cue-head[aria-expanded=true]:not(:hover):not(:focus-visible) svg { opacity: 0; }
+        .cue-trigger:hover, .cue-row:hover {
           color: var(--dsw-alias-label-primary);
           background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-border-l1));
         }
-        .knock-trigger[aria-expanded=true]:hover {
+        .cue-trigger[aria-expanded=true]:hover {
           background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-border-l2));
         }
       }
-      .knock-trigger:active, .knock-row:active {
+      .cue-trigger:active, .cue-row:active {
         background: var(--dsw-alias-interactive-bg-active, var(--dsw-alias-border-l2));
       }
       @media (pointer: coarse) {
-        .knock-trigger { min-width: 34px; height: 34px; }
-        .knock-row, button.knock-head { min-height: 40px; }
-        .knock-clip { white-space: normal; overflow-wrap: anywhere; }
+        .cue-trigger { min-width: 34px; height: 34px; }
+        .cue-row, button.cue-head { min-height: 40px; }
+        .cue-clip { white-space: normal; overflow-wrap: anywhere; }
       }
-      .knock-panel[data-open=false] {
+      .cue-panel[data-open=false] {
         opacity: 0; transform: translateY(-12px); pointer-events: none;
       }
       @media (prefers-reduced-motion: no-preference) {
-        .knock-panel {
+        .cue-panel {
           transition: opacity 160ms cubic-bezier(.4, 0, .2, 1), transform 160ms cubic-bezier(.4, 0, .2, 1);
         }
-        .knock-spinner { animation: knock-spin 1.5s linear infinite; }
+        .cue-spinner { animation: cue-spin 1.5s linear infinite; }
       }
-      @keyframes knock-spin { to { transform: rotate(360deg); } }
+      @keyframes cue-spin { to { transform: rotate(360deg); } }
     ` } } };
   },
 });

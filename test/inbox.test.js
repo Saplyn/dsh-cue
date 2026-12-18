@@ -17,6 +17,7 @@ try {
 }
 const {
   inbox, workspaceIndex, openConversation, position, sameInbox, attentionCount, sections, recoveryIndex, createPopup, afterExit,
+  attentionEntries, attentionKeySet, newAttention, mainSessionId, shouldNotifyAttention, titlePrefix, applyAttentionTitle,
 } = modules.get('client.inbox.js').factory();
 const row = (id, extra = {}) => ({ id, displayTitle: id, updatedAt: 0, blank: false, ...extra });
 const child = (id, parentId) => row(id, { parentId, origin: 'subagent' });
@@ -39,20 +40,81 @@ function select(rows, statuses, projections = {}, excluded = []) {
 test('the bundle owns one UI entry and its scoped, theme-based styles', () => {
   const entry = modules.get(undefined);
   assert.equal(typeof entry.factory, 'function');
-  const css = entry.meta().stylesheets['knock.css'].text();
-  assert.match(css, /\.knock-trigger/);
-  assert.match(css, /\.knock-panel/);
+  const css = entry.meta().stylesheets['cue.css'].text();
+  assert.match(css, /\.cue-trigger/);
+  assert.match(css, /\.cue-panel/);
   assert.doesNotMatch(css, /#[a-f0-9]{3,8}\b|\b(?:rgb|hsl)a?\(|var\(--(?!dsw-alias-)/i);
 });
 
+test('attention notifications ignore baselines and running work, and identify new requests/results', () => {
+  const rows = [row('one'), child('helper', 'one')];
+  const running = { running: true };
+  const question = key => ({ pendingInteraction: { kind: 'question', key } });
+  const initial = select(rows, { one: running, helper: running });
+  assert.deepEqual(attentionEntries(initial), []);
+  assert.deepEqual(newAttention(null, attentionEntries(initial)), []);
+
+  const asked = select(rows, { one: running, helper: question('q1') });
+  const entries = attentionEntries(asked);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].row.id, 'helper');
+  assert.equal(entries[0].key, 'helper:question:q1');
+  const known = attentionKeySet(entries);
+  assert.deepEqual(newAttention(known, entries), []);
+
+  const mixed = select(rows, { one: running, helper: question('q1') });
+  const same = attentionEntries(mixed);
+  assert.deepEqual(newAttention(known, same), []);
+  const parentResult = select(rows, { one: { ...unread, ...running }, helper: question('q1') });
+  const next = attentionEntries(parentResult);
+  assert.deepEqual(newAttention(known, next).map(entry => entry.row.id), ['one']);
+  assert.equal(next.find(entry => entry.row.id === 'one').key, 'one:unread:');
+
+  const timed = select(rows, {}, { one: { userQuestions: { active: [{ callId: 'q2' }] } } });
+  assert.equal(attentionEntries(timed)[0].key, 'one:question:q2');
+  const card = select(rows, { one: { pendingInteraction: { kind: 'question', callId: 'q2', key: 'question:one:q2' } } });
+  assert.equal(attentionEntries(card)[0].key, attentionEntries(timed)[0].key);
+  const cleared = select(rows, { one: running, helper: running });
+  const knownAfterClear = attentionKeySet(attentionEntries(cleared));
+  const again = select(rows, { one: running, helper: question('q3') });
+  assert.deepEqual(newAttention(knownAfterClear, attentionEntries(again)).map(entry => entry.key), ['helper:question:q3']);
+});
+
+test('notifications only fire when the target is not the focused visible session', () => {
+  assert.equal(shouldNotifyAttention({ hidden: true, focused: false, currentId: 'one', rowId: 'one' }), true);
+  assert.equal(shouldNotifyAttention({ hidden: false, focused: false, currentId: 'one', rowId: 'one' }), true);
+  assert.equal(shouldNotifyAttention({ hidden: false, focused: true, currentId: 'one', rowId: 'one' }), false);
+  assert.equal(shouldNotifyAttention({ hidden: false, focused: true, currentId: 'one', rowId: 'two' }), true);
+  assert.equal(shouldNotifyAttention({ hidden: false, focused: true, currentId: undefined, rowId: 'one' }), true);
+  assert.equal(mainSessionId({ byId: {
+    one: row('one'), two: row('two', { retainedBy: { mainView: 1 } }),
+  } }), 'two');
+});
+
+test('tab titles prefix the attention count without damaging the host or user title', () => {
+  assert.equal(titlePrefix(0), '');
+  assert.equal(titlePrefix(2), '(2) ');
+  assert.equal(applyAttentionTitle('Session — DSH', '', 2), '(2) Session — DSH');
+  assert.equal(applyAttentionTitle('(2) Session — DSH', '(2) ', 0), 'Session — DSH');
+  assert.equal(applyAttentionTitle('(2) (3) Budget', '(2) ', 0), '(3) Budget');
+  assert.equal(applyAttentionTitle('(2) Old — DSH', '(2) ', 3), '(3) Old — DSH');
+  assert.equal(applyAttentionTitle('New — DSH', '(2) ', 3), '(3) New — DSH');
+});
+
+test('sameInbox notices a new request identity in the same session', () => {
+  const first = select([row('a')], { a: { pendingInteraction: { kind: 'question', key: 'q1' } } });
+  const second = select([row('a')], { a: { pendingInteraction: { kind: 'question', key: 'q2' } } });
+  assert(!sameInbox(first, second));
+});
+
 test('the hidden panel sits above its resting position, with motion only when permitted', () => {
-  const css = modules.get(undefined).meta().stylesheets['knock.css'].text();
-  const hidden = css.match(/\.knock-panel\[data-open=false\]\s*\{([^}]+)\}/)[1];
+  const css = modules.get(undefined).meta().stylesheets['cue.css'].text();
+  const hidden = css.match(/\.cue-panel\[data-open=false\]\s*\{([^}]+)\}/)[1];
   assert.match(hidden, /opacity:\s*0;/);
   assert.match(hidden, /translateY\(-12px\)/);
   assert.match(hidden, /pointer-events:\s*none/);
-  assert.match(css, /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.knock-panel\s*\{\s*transition: opacity 160ms [^;]*transform 160ms/);
-  assert.doesNotMatch(css, /knock-panel-enter/);
+  assert.match(css, /@media \(prefers-reduced-motion: no-preference\)\s*\{\s*\.cue-panel\s*\{\s*transition: opacity 160ms [^;]*transform 160ms/);
+  assert.doesNotMatch(css, /cue-panel-enter/);
 });
 
 test('exit waits for both properties, handles cancellation and ignores unrelated animations', async () => {
