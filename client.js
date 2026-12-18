@@ -91,7 +91,10 @@ window.__ModuleLoader__.load({
       for (const session of Object.values(list.byId)) {
         const { id, updatedAt, parentId } = session;
         if (archived.has(id)) continue;
-        const reason = attention(session, statuses.get(id), list.projectionsBySession[id]?.values);
+        const status = statuses.get(id);
+        const running = (status?.running ?? session.running) === true;
+        const reason = attention(session, status, list.projectionsBySession[id]?.values)
+          ?? (running ? { kind: 'running', priority: 3 } : null);
         if (!reason) continue;
         const root = parentOf(session, list.byId, archived);
         if (!root) continue;
@@ -106,7 +109,7 @@ window.__ModuleLoader__.load({
           : undefined;
         if (child?.mode === 'external') continue;
         const title = child?.label || child?.name || session.title?.trim() || session.displayTitle;
-        groups.get(root.id).rows.push({ id, title, updatedAt, ...reason });
+        groups.get(root.id).rows.push({ id, title, updatedAt, running, ...reason });
       }
       const result = [...groups.values()].filter(group => group.rows.length);
       for (const group of result) group.rows.sort(compare);
@@ -120,7 +123,7 @@ window.__ModuleLoader__.load({
         return group.id === next.id && group.title === next.title && group.workspace === next.workspace
           && group.rows.length === next.rows.length && group.rows.every((row, j) => {
             const other = next.rows[j];
-            return row.id === other.id && row.title === other.title
+            return row.id === other.id && row.title === other.title && row.running === other.running
               && row.kind === other.kind && row.reveal === other.reveal;
           });
       });
@@ -133,8 +136,13 @@ window.__ModuleLoader__.load({
       if (row.reveal) ctx.get('userQuestionPanels')?.reveal(row.id, row.reveal);
     }
 
+    // Running is informational. Only a family with an attention item counts.
+    function attentionCount(groups) {
+      return groups.filter(group => group.rows[0].kind !== 'running').length;
+    }
+
     // The first row is the family's most urgent item. Keep the family intact
-    // even when a helper needs input and the parent also has an unread result.
+    // even when a helper needs input while its parent is still running.
     function sections(groups) {
       const byKind = new Map();
       for (const group of groups) {
@@ -142,7 +150,9 @@ window.__ModuleLoader__.load({
         if (!byKind.has(kind)) byKind.set(kind, []);
         byKind.get(kind).push(group);
       }
-      return [...byKind].map(([kind, families]) => ({ kind, families }));
+      return [...byKind].map(([kind, families]) => ({
+        kind, families, count: kind === 'running' ? undefined : families.length,
+      }));
     }
 
     function position(rect, width, height) {
@@ -202,7 +212,7 @@ window.__ModuleLoader__.load({
       return () => { live = false; };
     }
 
-    return { inbox, sameInbox, workspaceIndex, openConversation, sections, position, createPopup, afterExit };
+    return { inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, position, createPopup, afterExit };
   },
 });
 
@@ -213,7 +223,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } = React;
     const {
-      inbox, sameInbox, workspaceIndex, openConversation, sections, position, createPopup, afterExit,
+      inbox, sameInbox, workspaceIndex, openConversation, attentionCount, sections, position, createPopup, afterExit,
     } = require('./client.inbox.js');
     const slot = 'conversation.session.header.utilities';
     const ns = 'dsh-knock';
@@ -221,9 +231,9 @@ window.__ModuleLoader__.load({
       en: {
         title: 'Agent inbox', bell: 'Agent inbox ({count})', show: 'Show agent inbox', empty: 'You’re all caught up',
         'section.approval': 'Approvals', 'section.question': 'Questions', 'section.plan-review': 'Plan reviews',
-        'section.input': 'Needs input', 'section.failed': 'Failed', 'section.unread': 'Unread results',
+        'section.input': 'Needs input', 'section.failed': 'Failed', 'section.unread': 'Unread results', 'section.running': 'Running',
         approval: 'Approval', question: 'Question', 'plan-review': 'Plan review',
-        input: 'Needs input', failed: 'Failed', unread: 'Unread result',
+        input: 'Needs input', failed: 'Failed', unread: 'Unread result', running: 'Running',
         ungrouped: 'Ungrouped', main: 'Main session',
         loading: 'Loading sessions…', offline: 'Unread results may be out of date.',
         workspaceError: 'Workspace information may be out of date.',
@@ -232,9 +242,9 @@ window.__ModuleLoader__.load({
       zh: {
         title: '会话提醒', bell: '会话提醒（{count}）', show: '显示会话提醒', empty: '暂无待处理事项',
         'section.approval': '待审批', 'section.question': '待回答', 'section.plan-review': '待审核计划',
-        'section.input': '待处理', 'section.failed': '执行失败', 'section.unread': '未读结果',
+        'section.input': '待处理', 'section.failed': '执行失败', 'section.unread': '未读结果', 'section.running': '正在运行',
         approval: '待审批', question: '待回答', 'plan-review': '待审核计划',
-        input: '待处理', failed: '执行失败', unread: '未读结果',
+        input: '待处理', failed: '执行失败', unread: '未读结果', running: '正在运行',
         ungrouped: '未分组', main: '主会话',
         loading: '正在加载会话…', offline: '未读结果可能不是最新状态。',
         workspaceError: '工作区信息可能不是最新状态。',
@@ -255,6 +265,14 @@ window.__ModuleLoader__.load({
     }
 
     function statusIcon(kind) {
+      if (kind === 'running') {
+        return h('span', { className: 'knock-status', 'data-kind': kind, 'aria-hidden': true },
+          h('svg', {
+            className: 'knock-spinner', width: 14, height: 14, viewBox: '0 0 16 16',
+            fill: 'none', stroke: 'currentColor', strokeWidth: 4 / 3,
+          }, h('circle', { cx: 8, cy: 8, r: 6.33, opacity: 0.25 }),
+          h('path', { d: 'M8 1.67A6.33 6.33 0 0 1 14.33 8', strokeLinecap: 'round' })));
+      }
       const marks = {
         unread: 'm5.2 8.1 1.9 1.95 3.8-3.95',
         failed: 'm5.8 5.8 4.4 4.4m0-4.4-4.4 4.4',
@@ -287,7 +305,10 @@ window.__ModuleLoader__.load({
         group.rows.map(row => {
           const title = grouped && row.id === group.id ? t('main') : row.title;
           const context = grouped ? heading : workspace;
-          const reason = t(row.kind);
+          const alsoRunning = row.running && row.kind !== 'running';
+          const status = t(row.kind);
+          const reason = alsoRunning ? `${status} · ${t('running')}` : status;
+          const meta = grouped ? status : workspace;
           const label = `${title} · ${reason} · ${context}`;
           const details = { title, context, reason, kind: row.kind };
           return h('button', {
@@ -305,12 +326,12 @@ window.__ModuleLoader__.load({
             onClick: () => choose(row),
           }, statusIcon(row.kind),
           h('span', { className: 'knock-clip knock-name', dir: 'auto' }, title),
-          h('span', { className: 'knock-clip knock-meta', dir: 'auto' }, grouped ? reason : workspace),
+          h('span', { className: 'knock-clip knock-meta', dir: 'auto' }, alsoRunning ? `${t('running')} · ${meta}` : meta),
           h('span', { className: 'knock-arrow' }, icon('arrow', 14)));
         }));
     }
 
-    function Section({ kind, families, ...props }) {
+    function Section({ kind, families, count, ...props }) {
       const [expanded, setExpanded] = useState(true);
       const label = props.t(`section.${kind}`);
       return h('section', { className: 'knock-section', 'aria-label': label },
@@ -320,7 +341,7 @@ window.__ModuleLoader__.load({
             props.preview?.dismiss();
             setExpanded(value => !value);
           },
-        }, label, h(Count, { count: families.length }), icon('arrow', 14)),
+        }, label, count !== undefined && h(Count, { count }), icon('arrow', 14)),
         expanded && families.map(group => h(Group, { key: group.id, group, ...props })));
     }
 
@@ -352,7 +373,7 @@ window.__ModuleLoader__.load({
 
     function Details({ preview, panelStyle, renderFactorySlot, height }) {
       const { kind, title, context, reason, top } = preview.card;
-      const state = kind === 'failed' ? 'error' : kind === 'unread' ? 'done' : 'warning';
+      const state = { failed: 'error', unread: 'done', running: 'ongoing' }[kind] ?? 'warning';
       const ref = useRef(null);
       const [offset, setOffset] = useState(0);
       useLayoutEffect(() => {
@@ -538,7 +559,7 @@ window.__ModuleLoader__.load({
         if (next) popup.show({ anchor, panelId, current: sessionId, groups, notice });
         else popup.close(anchor);
       }
-      const count = groups.length;
+      const count = attentionCount(groups);
       return h(Bell, { anchor, open, setOpen, count, label: t('bell', { count }), tip: t('show'), panelId, Portal, viewport });
     }
 
@@ -574,7 +595,7 @@ window.__ModuleLoader__.load({
           }),
         }, Knock));
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay', id: ns, registrant: 'dsh-knock/popup', locale: ns,
+          name: 'shell.overlay', id: ns, registrant: 'dsh-knock/activity-popup', locale: ns,
           inject: () => ({ hooks: { knockPopup: popup }, popup, jump: row => openConversation(ctx, row) }),
         }, PopupLayer));
       },
@@ -654,6 +675,7 @@ window.__ModuleLoader__.load({
       .knock-status[data-kind=failed] { color: var(--dsw-alias-state-error-primary); }
       .knock-status[data-kind=unread] { color: var(--dsw-alias-state-success-primary); }
       .knock-status[data-kind=idle] { color: var(--dsw-alias-label-secondary); }
+      .knock-status[data-kind=running] { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
       .knock-clip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
       .knock-name, .knock-parent > span:first-of-type { flex: 1; }
       .knock-meta {
@@ -692,7 +714,9 @@ window.__ModuleLoader__.load({
         .knock-panel {
           transition: opacity 160ms cubic-bezier(.4, 0, .2, 1), transform 160ms cubic-bezier(.4, 0, .2, 1);
         }
+        .knock-spinner { animation: knock-spin 1.5s linear infinite; }
       }
+      @keyframes knock-spin { to { transform: rotate(360deg); } }
     ` } } };
   },
 });

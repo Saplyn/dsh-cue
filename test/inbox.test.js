@@ -16,7 +16,7 @@ try {
   delete globalThis.window;
 }
 const {
-  inbox, workspaceIndex, openConversation, position, sameInbox, sections, createPopup, afterExit,
+  inbox, workspaceIndex, openConversation, position, sameInbox, attentionCount, sections, createPopup, afterExit,
 } = modules.get('client.inbox.js').factory();
 const row = (id, extra = {}) => ({ id, displayTitle: id, updatedAt: 0, blank: false, ...extra });
 const child = (id, parentId) => row(id, { parentId, origin: 'subagent' });
@@ -126,10 +126,55 @@ test('an old exit cannot remove a reopened popup, a later exit, or another sessi
   assert.equal(popup.getSnapshot(), null);
 });
 
-test('working, idle, seen, blank, and missing sessions do not add noise', () => {
-  assert.deepEqual(select([row('a'), row('b'), row('c'), row('d', { blank: true })], {
-    a: { running: true }, b: {}, c: { completionUnread: false }, d: unread, gone: failed,
+test('idle, seen, blank, and missing sessions do not add noise', () => {
+  assert.deepEqual(select([row('a'), row('b'), row('c', { blank: true })], {
+    a: { running: false }, b: { completionUnread: false }, c: unread, gone: failed,
   }), []);
+});
+
+test('lists running sessions and nested helpers across workspaces with no count', () => {
+  const rows = [
+    row('one', { running: true }), child('helper', 'one'), child('nested', 'helper'),
+    row('two', { running: true }), row('fork', { parentId: 'one', running: true }),
+    row('stopped', { running: true }), child('external', 'one'), row('archived'), child('hidden', 'archived'),
+  ];
+  const running = { running: true };
+  const groups = select(rows, {
+    helper: running, nested: running, two: { running: undefined },
+    stopped: { running: false }, external: running, archived: running, hidden: running, unknown: running,
+  }, { one: { subagentCatalog: [{ id: 'external', mode: 'external' }] } }, ['archived']);
+  const blocks = sections(groups);
+  assert.deepEqual(blocks.map(({ kind, count }) => [kind, count]), [['running', undefined]]);
+  assert.equal(attentionCount(groups), 0);
+  const byFamily = Object.fromEntries(groups.map(g => [g.id, g]));
+  assert.equal(byFamily.one.workspace, 'Product');
+  assert.equal(byFamily.two.workspace, 'Labs');
+  assert.deepEqual(byFamily.one.rows.map(r => r.id), ['helper', 'nested', 'one']);
+  assert.deepEqual(Object.keys(byFamily).sort(), ['fork', 'one', 'two']);
+  const jumped = [];
+  openConversation({ uiWorkspace: { openSession: id => jumped.push(id) } }, byFamily.one.rows[1]);
+  assert.deepEqual(jumped, ['nested']);
+});
+
+test('running does not hide attention, double-count a family, or leave a stale row after stopping', () => {
+  const rows = [row('one'), child('helper', 'one'), row('two')];
+  const running = { running: true };
+  const mixed = select(rows, {
+    one: { ...unread, ...running }, helper: { ...request('question'), ...running }, two: running,
+  });
+  assert.deepEqual(sections(mixed).map(({ kind, count }) => [kind, count]), [['question', 1], ['running', undefined]]);
+  assert.equal(attentionCount(mixed), 1);
+  assert.deepEqual(mixed[0].rows.map(({ id, kind, running }) => [id, kind, running]), [
+    ['helper', 'question', true], ['one', 'unread', true],
+  ]);
+
+  const helperStops = select(rows, { one: { ...unread, ...running }, helper: request('question'), two: running });
+  assert.equal(attentionCount(helperStops), 1);
+  assert(!sameInbox(mixed, helperStops));
+  const seen = select(rows, { one: running, helper: running, two: running });
+  assert.equal(attentionCount(seen), 0);
+  assert.deepEqual(sections(seen).map(s => s.kind), ['running']);
+  assert.deepEqual(select(rows, {}), []);
 });
 
 test('localizes the default workspace and disambiguates only duplicate names', () => {
